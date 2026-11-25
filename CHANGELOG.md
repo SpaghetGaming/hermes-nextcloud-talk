@@ -4,6 +4,30 @@ All notable changes to this project are documented here. Versioning follows
 [Semantic Versioning](https://semver.org/); the version tracked is the
 combined plugin's (`plugin.yaml` at the repo root).
 
+## [1.20.0] - 2026-11-25
+
+### Added
+
+- **A reply carries what it answers**: Talk embeds the entire quoted message
+  inside every reply payload, but the user adapter only ever read
+  `parent.id` (for reactions to approval cards) and dropped the text, so
+  "start the work you recommended" on an old message arrived as bare words
+  with no anchor — after a `/new`, a compaction, or simply once the quoted
+  message fell out of the session. `_on_message` now injects the parent as
+  an anchor block (`name: text [id, time]`, placeholders resolved, capped at
+  1200 chars) before the person's own message, so the turn knows exactly
+  what it answers. A parent already handed over in the room's unanswered-
+  message backlog is not repeated; real threads keep using the thread-root
+  machinery (no double context); a reply whose payload has no embedded text
+  falls back to Talk's one-message context endpoint, best effort and silent
+  on failure.
+- **`talk_message_context`**: read one message of the current room by id,
+  with a small window of its neighbours and the message it quoted — the
+  number in a pasted `.../call/<room>#message_1234` link is the id. Room-
+  locked like the other read tools, registered in the `nctalk-room-read`
+  toolset under the `history` guest group, so a room that opened
+  `guest_tools: [history]` opens it to guests too.
+
 ## [1.19.0] - 2026-11-21
 
 ### Added

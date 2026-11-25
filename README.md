@@ -62,18 +62,19 @@ rooms:
 Someone allowed in only one room (like `carol` above) is a guest: Hermes runs
 their turns non-owner, with no tools beyond web search. So "where are the docs
 from the meeting?" got "I can't look that up from here". A room rule can now
-open three read tools to the people it admits, in that room only:
+open four read tools to the people it admits, in that room only:
 
 ```yaml
 rooms:
   abcd1234: {users: [carol], only: false, guest_tools: [history, threads, files]}
 ```
 
-| group     | tool                | reads                                              |
-|-----------|---------------------|----------------------------------------------------|
-| `history` | `talk_room_history` | this room's messages (main timeline or one thread) |
-| `threads` | `talk_room_threads` | this room's threads                                |
-| `files`   | `talk_room_files`   | files shared into this room                        |
+| group     | tool                   | reads                                             |
+|-----------|------------------------|---------------------------------------------------|
+| `history` | `talk_room_history`    | this room's messages (main timeline or one thread) |
+| `history` | `talk_message_context` | one message of this room by id, plus its window    |
+| `threads` | `talk_room_threads`    | this room's threads                                |
+| `files`   | `talk_room_files`      | files shared into this room                        |
 
 The tools take no room argument; the room is always the turn's own. They show
 only what any member of the room already sees in Talk. Each call goes through

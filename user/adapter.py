@@ -348,6 +348,10 @@ HOME_THREAD_ENV = "NEXTCLOUD_TALK_HOME_CHANNEL_THREAD_ID"
 THREAD_LOOKUP_RETRY_SECONDS = 300.0  # an unknown thread root is re-read after this
 THREAD_CACHE_MAX = 2000
 THREAD_ROOT_MAX_CHARS = 1500
+# A reply's parent message is handed to the model at most this long: enough to
+# answer "start the work you recommended" against a message older than the
+# session, bounded so a quoted wall never swamps the turn.
+REPLY_ANCHOR_MAX_CHARS = 1200
 # Resume: a thread idle this long gets its recent history handed back to the
 # model on the next turn, so a reset Hermes session still knows where it stood.
 THREAD_RESUME_ENV = "NEXTCLOUD_TALK_THREAD_RESUME_HOURS"
@@ -544,6 +548,50 @@ def _is_agent_actor(actor: Dict[str, Optional[str]], agent_users: frozenset) -> 
     if not actor_id:
         return False
     return actor_id in agent_users or actor_id.split("@", 1)[0] in agent_users
+
+
+def _reply_anchor_line(parent: Dict[str, Any], max_chars: int = REPLY_ANCHOR_MAX_CHARS) -> str:
+    """Render one embedded ``parent`` object as an anchor line, ``id/time + name: text``.
+
+    Talk sends the whole quoted message inside a reply's payload; the placeholders
+    are resolved like any inbound text so a quoted ``{file}`` or mention reads
+    normally. Returns "" when there is nothing to say (empty or system text).
+    """
+    raw = parent.get("message")
+    if not isinstance(raw, str) or parent.get("systemMessage"):
+        return ""
+    body = _resolve_object_placeholders(
+        _resolve_file_placeholders(
+            _resolve_mention_placeholders(raw.strip(), parent.get("messageParameters")),
+            parent.get("messageParameters")),
+        parent.get("messageParameters"))
+    if not body:
+        return ""
+    body = " ".join(body.split())[:max_chars]
+    name = parent.get("actorDisplayName") or parent.get("actorId") or "someone"
+    stamp = ""
+    ts = parent.get("timestamp")
+    if ts:
+        try:
+            stamp = datetime.fromtimestamp(int(ts), tz=timezone.utc).strftime(
+                "%Y-%m-%d %H:%M UTC")
+        except (TypeError, ValueError, OSError):
+            pass
+    pid = parent.get("id")
+    meta = ", ".join(str(x) for x in (f"id {pid}" if pid else "", stamp) if x)
+    return f"{name}: {body}" + (f" [{meta}]" if meta else "")
+
+
+def _with_reply_anchor(text: str, anchor: str) -> str:
+    """Prefix a turn with the earlier message it answers.
+
+    A reply-to on the main timeline carries no thread and no session history of
+    its own: without this the model sees bare text like "start the work you
+    recommended" with no anchor for what "you" said.
+    """
+    return (f"[They are replying to this earlier message; it may predate your session. "
+            f"Answer about that exchange, and if they ask you to act on it, do that work "
+            f"now.]\n{anchor}\n\n[Their message to you]\n{text}")
 
 
 def _with_room_context(text: str, backlog: List[str]) -> str:
@@ -1954,9 +2002,14 @@ class NextcloudTalkUserAdapter(BasePlatformAdapter):
             await self.handle_message(event)
             return
         backlog = self._room_context.pop(key, [])
-        self._room_context_ids.pop(key, None)
+        known_ids = self._room_context_ids.pop(key, None) or {}
         if backlog:
             event.text = _with_room_context(text, backlog)
+        anchor = await self._reply_anchor(token, message, known_ids, thread_id)
+        if anchor:
+            # A reply-to on the main timeline: hand over the quoted message, which
+            # Talk already embeds in the payload but the turn would otherwise drop.
+            event.text = _with_reply_anchor(event.text, anchor)
         if thread is not None and key not in self._thread_root_given:
             # First turn of this thread's session: say what the thread is.
             self._thread_root_given.add(key)
@@ -2307,6 +2360,51 @@ class NextcloudTalkUserAdapter(BasePlatformAdapter):
             if len(ids) > 4 * max(self._context_messages, 1):
                 kept = set(self._room_context[key])
                 self._room_context_ids[key] = {k: v for k, v in ids.items() if v in kept}
+
+    async def _reply_anchor(self, token: str, message: Dict[str, Any],
+                            known_ids: Dict[str, str],
+                            thread_id: Optional[str]) -> str:
+        """The earlier message a main-timeline reply quotes, as an anchor line (or "").
+
+        Talk embeds the whole parent object in every reply payload; only
+        ``parent.id`` was ever read (for reactions to approvals), so the quoted
+        text was dropped and the turn arrived with no anchor. Real threads are
+        left alone: their root and history ride in via the thread machinery.
+        A parent already handed over in the room backlog is not repeated, and a
+        payload without the embedded text (a federated reply) falls back to the
+        one-message context endpoint.
+        """
+        if thread_id:
+            return ""
+        parent = message.get("parent")
+        if not isinstance(parent, dict):
+            return ""
+        parent_id = str(parent.get("id") or "")
+        if not parent_id or parent_id in known_ids:
+            return ""
+        anchor = _reply_anchor_line(parent)
+        if anchor:
+            return anchor
+        return await self._anchor_from_context(token, parent_id)
+
+    async def _anchor_from_context(self, token: str, parent_id: str) -> str:
+        """Read one message's text from Talk's context endpoint (best effort)."""
+        if self._http_client is None or not parent_id.isdigit():
+            return ""
+        try:
+            resp = await self._http_client.get(
+                f"/ocs/v2.php/apps/spreed/api/v1/chat/{token}/{parent_id}/context",
+                params={"format": "json"},
+            )
+            resp.raise_for_status()
+            window = resp.json().get("ocs", {}).get("data", []) or []
+        except Exception as e:
+            logger.debug("[%s] context read for %s/%s failed: %s", self.name, token, parent_id, e)
+            return ""
+        for m in window:
+            if str((m or {}).get("id") or "") == parent_id:
+                return _reply_anchor_line(m)
+        return ""
 
     def _apply_backlog_edit(self, token: str, system_message: Dict[str, Any]) -> None:
         """Rewrite or drop the backlog line of an edited/deleted unanswered message."""

@@ -819,8 +819,10 @@ TALK_THREAD_CLOSE_SCHEMA = {
 ROOM_READ_TOOLSET = "nctalk-room-read"
 ROOM_READ_ENABLE_ENV = "NEXTCLOUD_TALK_ROOM_READ_TOOLS"
 _SHARES_PATH = "/ocs/v2.php/apps/spreed/api/v1/chat/{room}/share"
+_CONTEXT_PATH = "/ocs/v2.php/apps/spreed/api/v1/chat/{room}/{message}/context"
 HISTORY_MAX = 100
 HISTORY_TEXT_MAX = 2000
+CONTEXT_WINDOW_MAX = 50
 FILES_MAX = 100
 _ELSEWHERE_KEYS = ("room", OVERRIDE_ARG, "token", "chat_id")
 _access_cache: dict = {}
@@ -939,6 +941,62 @@ def talk_room_history(args: dict, **_kw: Any) -> str:
     return _result(**out)
 
 
+def _context_line(m: dict) -> str:
+    """One chat message from a context window as ``author: text [id, time]`` ("" if unrenderable)."""
+    if m.get("systemMessage") or m.get("messageType") not in (None, "comment", "voice-message"):
+        return ""
+    text = " ".join(_render(str(m.get("message") or ""), m.get("messageParameters")).split())
+    if not text:
+        return ""
+    meta = ", ".join(str(x) for x in (
+        f"id {m['id']}" if m.get("id") else "",
+        _iso_time(m.get("timestamp"))) if x)
+    return f"{m.get('actorDisplayName') or m.get('actorId') or 'someone'}: {text[:HISTORY_TEXT_MAX]}" + \
+        (f" [{meta}]" if meta else "")
+
+
+def _iso_time(unix: Any) -> str:
+    """UTC stamp for a Talk timestamp; '' for junk."""
+    try:
+        from datetime import datetime, timezone
+        return datetime.fromtimestamp(int(unix), tz=timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+    except (TypeError, ValueError, OSError):
+        return ""
+
+
+def talk_message_context(args: dict, **_kw: Any) -> str:
+    args = args or {}
+    room, err = _this_room()
+    if err:
+        return _result(error=err)
+    message = str(args.get("message_id") or "").strip()
+    if not message.isdigit():
+        return _result(error="message_id must be a numeric message id from this room")
+    try:
+        status, data = _request("GET", _CONTEXT_PATH.format(room=room, message=message),
+                                params={"limit": _limit(args, 10, CONTEXT_WINDOW_MAX)})
+    except Exception as e:
+        return _result(error=f"could not read that message: {e}")
+    if status == 404:
+        return _result(error="that message id is not in this room")
+    if status >= 300 or not isinstance(data, list):
+        return _result(error=f"could not read that message: HTTP {status}")
+    window, target = [], None
+    for m in data:
+        if not isinstance(m, dict):
+            continue
+        line = _context_line(m)
+        if str(m.get("id") or "") == message:
+            target = line
+            continue
+        if line:
+            window.append(line)
+    if target is None:  # the window came back without the anchor itself
+        return _result(room=room, message_id=message, messages=window,
+                       note="the message itself was not in the returned window")
+    return _result(room=room, message=target, nearby=window)
+
+
 def talk_room_threads(args: dict, **_kw: Any) -> str:
     args = args or {}
     room, err = _this_room()
@@ -1020,10 +1078,26 @@ TALK_ROOM_FILES_SCHEMA = {
         "limit": {"type": "integer", "description": "How many files (default 30, max 100)."},
     }},
 }
+TALK_MESSAGE_CONTEXT_SCHEMA = {
+    "name": "talk_message_context",
+    "description": (
+        "Read one specific message of this Nextcloud Talk room by id, with a small window of "
+        "its neighbours: author, time, text, and the message it quoted. Use it when someone "
+        "refers to an earlier message you no longer have, pastes a message link like "
+        ".../call/<room>#message_1234 (the number is the message_id), or replies to something "
+        "older than your session and you need to know exactly what they answered." + _ROOM_ONLY),
+    "parameters": {"type": "object", "properties": {
+        "message_id": {"type": "string",
+                       "description": "Numeric id of the message to read (required)."},
+        "limit": {"type": "integer",
+                  "description": "Neighbouring messages around it (default 10, max 50)."},
+    }, "required": ["message_id"]},
+}
 ROOM_READ_TOOLS = (
     ("talk_room_history", TALK_ROOM_HISTORY_SCHEMA, talk_room_history, "📜", "history"),  # scroll
     ("talk_room_threads", TALK_ROOM_THREADS_SCHEMA, talk_room_threads, "🗂️", "threads"),  # dividers
     ("talk_room_files", TALK_ROOM_FILES_SCHEMA, talk_room_files, "📎", "files"),  # paperclip
+    ("talk_message_context", TALK_MESSAGE_CONTEXT_SCHEMA, talk_message_context, "🔗", "history"),  # link
 )
 
 

@@ -1,6 +1,7 @@
-"""v1.16.0: room-locked read tools a room guest may use (talk_room_history / _threads / _files).
+"""v1.16.0: room-locked read tools a room guest may use (talk_room_history / _threads / _files,
+plus v1.20.0 talk_message_context).
 
-The tools take no room argument: the room is the bound turn's. Their Hermes guest guard allows
+The tools take no room argument: the room is always the bound turn's. Their Hermes guest guard allows
 a non-owner call only from a Talk room whose access-file rule lists the tool's group under
 ``guest_tools``, by a person allowed in that room, with no argument aiming elsewhere.
 No network."""
@@ -41,6 +42,16 @@ class Talk:
             return 200, {"capabilities": {"spreed": {"features": ["chat-v2", "threads"]}}}
         if path.endswith("/threads/recent"):
             return 200, [{"thread": {"id": 15652, "title": "Doorway", "numReplies": 3, "lastActivity": 1}}]
+        if path.endswith("/context"):
+            return 200, [
+                {"id": 15650, "actorId": "manolo", "actorDisplayName": "Manolo", "timestamp": 1,
+                 "message": "before", "messageType": "comment", "systemMessage": ""},
+                {"id": 15651, "actorId": "lumina", "actorDisplayName": "Lumina", "timestamp": 2,
+                 "message": "the {mention-user1} offer", "messageType": "comment", "systemMessage": "",
+                 "messageParameters": {"mention-user1": {"type": "user", "id": "lumina", "name": "Lumina"}}},
+                {"id": 15652, "actorId": "bot", "messageType": "system", "systemMessage": "message_edited",
+                 "message": "You edited a message"},
+            ]
         if path.endswith("/share"):
             return 200, {"15624": {"id": 15624, "actorId": "manolo", "actorDisplayName": "Manolo",
                                    "timestamp": 5, "messageParameters": {"file": {
@@ -166,8 +177,22 @@ def test_threads_and_files_are_this_room(talk, monkeypatch):
     assert talk.calls[-1][2]["objectType"] == "file"
 
 
+def test_message_context_returns_the_target_verbatim_and_neighbours(talk, monkeypatch):
+    _in(monkeypatch)
+    out = j(ct.talk_message_context({"message_id": "15651", "room": OTHER}))
+    method, path, params = talk.calls[-1]
+    assert method == "GET" and path.endswith(f"/chat/{ROOM}/15651/context") and OTHER not in path
+    assert out["message"].startswith("Lumina: the @Lumina offer") and "id 15651" in out["message"]
+    assert [n.split(": ", 1)[0] for n in out["nearby"]] == ["Manolo"]  # system line dropped
+    assert j(ct.talk_message_context({"message_id": "junk"}))["error"] == \
+        "message_id must be a numeric message id from this room"
+    assert j(ct.talk_message_context({}))["error"] == \
+        "message_id must be a numeric message id from this room"
+
+
 def test_tools_refuse_outside_talk(talk):
-    for fn in (ct.talk_room_history, ct.talk_room_threads, ct.talk_room_files):
+    for fn in (ct.talk_room_history, ct.talk_room_threads, ct.talk_room_files,
+               ct.talk_message_context):
         assert "only from a Nextcloud Talk room" in j(fn({"room": ROOM}))["error"]
 
 
@@ -183,6 +208,7 @@ def test_registration_passes_guards_only_to_a_core_that_takes_them():
     ct.register_tools(NewCore())
     guarded = {n: g for n, g in seen if g is not None}
     assert set(guarded) == {"talk_room_history", "talk_room_threads", "talk_room_files",
+                            "talk_message_context",
                             "talk_workspace_list", "talk_workspace_read", "talk_workspace_write",
                             "talk_ask_owner"}
     assert guarded["talk_workspace_write"].__name__ == "nctalk_guest_guard_workspace"
